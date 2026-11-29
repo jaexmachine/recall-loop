@@ -256,6 +256,89 @@ function prepareStudyItems<T>(items: T[], historyFilter: 'all' | 'new' | 'missed
   return count === 'all' ? prepared : prepared.slice(0, count);
 }
 
+function workspaceHasContent(workspace: SavedWorkspace) {
+  return !!(workspace.subjects.length || workspace.notes.trim() || workspace.questionsText.trim());
+}
+
+function mergeStudyText(first: string, second: string) {
+  const paragraphs = new Map<string, string>();
+  for (const paragraph of [first, second].flatMap((value) => value.split(/\n\s*\n/)).map((value) => value.trim()).filter(Boolean)) {
+    const key = paragraph.toLocaleLowerCase();
+    if (!paragraphs.has(key)) paragraphs.set(key, paragraph);
+  }
+  return [...paragraphs.values()].join('\n\n');
+}
+
+function mergeQuestionText(first: string, second: string) {
+  const prompts = new Map<string, string>();
+  [...splitQuestions(first), ...splitQuestions(second)].forEach((prompt) => {
+    const key = prompt.trim().toLocaleLowerCase();
+    if (key && !prompts.has(key)) prompts.set(key, prompt.trim());
+  });
+  return [...prompts.values()].map((prompt, index) => `${index + 1}. ${prompt}`).join('\n');
+}
+
+function mergeSavedWorkspaces(local: SavedWorkspace, account: SavedWorkspace): SavedWorkspace {
+  const mergedSubjects = new Map(account.subjects.map((subject) => [subject.id, subject]));
+  for (const localSubject of local.subjects) {
+    const accountSubject = mergedSubjects.get(localSubject.id);
+    if (!accountSubject) {
+      mergedSubjects.set(localSubject.id, localSubject);
+      continue;
+    }
+    const files = new Map(accountSubject.files.map((file) => [file.id, file]));
+    localSubject.files.forEach((file) => files.set(file.id, file));
+    const flashcards = new Map<string, ImportedFlashcard>();
+    [...(accountSubject.flashcards || []), ...(localSubject.flashcards || [])].forEach((card) => flashcards.set(`${card.front.trim().toLocaleLowerCase()}\u0000${card.back.trim().toLocaleLowerCase()}\u0000${card.source.trim().toLocaleLowerCase()}`, card));
+    const multipleChoice = new Map<string, ImportedMultipleChoice>();
+    [...(accountSubject.multipleChoiceQuestions || []), ...(localSubject.multipleChoiceQuestions || [])].forEach((item) => multipleChoice.set(`${item.question.trim().toLocaleLowerCase()}\u0000${item.source.trim().toLocaleLowerCase()}`, item));
+    mergedSubjects.set(localSubject.id, {
+      ...accountSubject,
+      ...localSubject,
+      notes: mergeStudyText(accountSubject.notes, localSubject.notes),
+      questionsText: mergeQuestionText(accountSubject.questionsText, localSubject.questionsText),
+      files: [...files.values()],
+      flashcards: [...flashcards.values()],
+      multipleChoiceQuestions: [...multipleChoice.values()],
+      aiStudySet: localSubject.aiStudySet || accountSubject.aiStudySet,
+    });
+  }
+  const subjects = [...mergedSubjects.values()];
+  const history = new Map<string, StudyAttempt>();
+  [...account.history, ...local.history].forEach((attempt) => history.set(attempt.id, attempt));
+  const matches = new Map<string, Match>();
+  [...account.matches, ...local.matches].forEach((match) => matches.set(match.question.trim().toLocaleLowerCase(), match));
+  const activeSubjectId = subjects.some((subject) => subject.id === local.activeSubjectId) ? local.activeSubjectId : subjects.some((subject) => subject.id === account.activeSubjectId) ? account.activeSubjectId : subjects[0]?.id || null;
+  const selectedSourceIds = [...new Set([...(account.selectedSourceIds || []), ...(local.selectedSourceIds || [])])];
+  return {
+    ...account,
+    ...local,
+    version: 2,
+    notes: mergeStudyText(account.notes, local.notes),
+    questionsText: mergeQuestionText(account.questionsText, local.questionsText),
+    demoMaterial: false,
+    subjects,
+    activeSubjectId,
+    selectedSourceId: local.selectedSourceId || account.selectedSourceId,
+    selectedSourceIds,
+    sourceScope: local.sourceScope,
+    attempted: Math.max(account.attempted, local.attempted),
+    correct: Math.max(account.correct, local.correct),
+    history: [...history.values()].sort((left, right) => right.createdAt.localeCompare(left.createdAt)).slice(0, 200),
+    matches: [...matches.values()],
+  };
+}
+
+function isSavedWorkspace(value: unknown): value is SavedWorkspace {
+  if (!value || typeof value !== 'object') return false;
+  const workspace = value as Partial<SavedWorkspace>;
+  return (workspace.version === 1 || workspace.version === 2)
+    && typeof workspace.notes === 'string'
+    && typeof workspace.questionsText === 'string'
+    && Array.isArray(workspace.subjects)
+    && workspace.subjects.every((subject) => !!subject && typeof subject.id === 'string' && typeof subject.name === 'string' && typeof subject.notes === 'string' && typeof subject.questionsText === 'string' && Array.isArray(subject.files));
+}
+
 function hashText(value: string) {
   let hash = 2166136261;
   for (let index = 0; index < value.length; index += 1) {
@@ -858,8 +941,41 @@ export default function App() {
   const [confirmRestoreBackup, setConfirmRestoreBackup] = useState(false);
   const [notice, setNotice] = useState('');
   const [storageReady, setStorageReady] = useState(Platform.OS !== 'web');
+  const [accountStatus, setAccountStatus] = useState<'checking' | 'ready' | 'unavailable'>(Platform.OS === 'web' ? 'checking' : 'unavailable');
+  const [accountUser, setAccountUser] = useState<{ id: string; email: string } | null>(null);
+  const [showAccountModal, setShowAccountModal] = useState(false);
+  const [accountEmail, setAccountEmail] = useState('');
+  const [accountEmailSent, setAccountEmailSent] = useState(false);
+  const [accountMessage, setAccountMessage] = useState('');
+  const [accountBusy, setAccountBusy] = useState(false);
+  const [cloudSyncReady, setCloudSyncReady] = useState(false);
+  const [cloudSyncState, setCloudSyncState] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const cloudHydratedUserRef = useRef<string | null>(null);
   const aiProviderName = aiProvider === 'gemini' ? 'Gemini' : 'OpenAI';
   const connectedProviderName = apiKeyProvider === 'openai' ? 'OpenAI' : 'Gemini';
+
+  const buildSavedWorkspace = (): SavedWorkspace => {
+    const savedSubjects = subjects.map((subject) => subject.id === activeSubjectId ? { ...subject, notes, questionsText } : subject);
+    return { version: 2, notes, questionsText, demoMaterial, matches, attempted, correct, history, subjects: savedSubjects, activeSubjectId, selectedSourceId, selectedSourceIds, sourceScope };
+  };
+
+  const applySavedWorkspace = (saved: SavedWorkspace) => {
+    const loadedSubjects = saved.subjects;
+    const activeId = loadedSubjects.some((subject) => subject.id === saved.activeSubjectId) ? saved.activeSubjectId : loadedSubjects[0]?.id || null;
+    const active = loadedSubjects.find((subject) => subject.id === activeId);
+    setNotes(active?.notes || saved.notes || '');
+    setQuestionsText(active?.questionsText || saved.questionsText || '');
+    setDemoMaterial(saved.demoMaterial === true);
+    setMatches(Array.isArray(saved.matches) ? saved.matches : []);
+    setAttempted(Number.isFinite(saved.attempted) ? saved.attempted : 0);
+    setCorrect(Number.isFinite(saved.correct) ? saved.correct : 0);
+    setHistory(Array.isArray(saved.history) ? saved.history.filter((item) => !!item && typeof item.id === 'string' && typeof item.question === 'string') : []);
+    setSubjects(loadedSubjects);
+    setActiveSubjectId(activeId);
+    setSelectedSourceId(typeof saved.selectedSourceId === 'string' ? saved.selectedSourceId : null);
+    setSelectedSourceIds(Array.isArray(saved.selectedSourceIds) ? saved.selectedSourceIds.filter((id): id is string => typeof id === 'string') : []);
+    setSourceScope(saved.sourceScope === 'file' || saved.sourceScope === 'notes' || saved.sourceScope === 'selected' ? saved.sourceScope : 'subject');
+  };
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ y: 0, animated: false });
@@ -908,13 +1024,97 @@ export default function App() {
 
   useEffect(() => {
     if (Platform.OS !== 'web' || !storageReady) return;
-    const savedSubjects = subjects.map((subject) => subject.id === activeSubjectId ? { ...subject, notes, questionsText } : subject);
-    const saved: SavedWorkspace = { version: 2, notes, questionsText, demoMaterial, matches, attempted, correct, history, subjects: savedSubjects, activeSubjectId, selectedSourceId, selectedSourceIds, sourceScope };
+    const saved = buildSavedWorkspace();
     const timer = window.setTimeout(() => {
     void saveWorkspaceSnapshot(saved).catch((error) => setNotice(`Browser storage could not save this workspace${error instanceof Error ? `: ${error.message}` : ''}. Download a backup before closing this tab.`));
     }, 350);
     return () => window.clearTimeout(timer);
   }, [storageReady, notes, questionsText, demoMaterial, matches, attempted, correct, history, subjects, activeSubjectId, selectedSourceId, selectedSourceIds, sourceScope]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web') return;
+    let cancelled = false;
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('signed_in')) setNotice('You’re signed in. Your workspace will sync to this account.');
+    if (params.has('auth_error')) setNotice('That sign-in link expired or could not be verified. Request a fresh link.');
+    if (params.has('signed_in') || params.has('auth_error')) {
+      params.delete('signed_in');
+      params.delete('auth_error');
+      const query = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`);
+    }
+    void fetch('/api/auth?action=session', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+      .then(async (response) => ({ response, payload: await response.json().catch(() => null) }))
+      .then(({ response, payload }) => {
+        if (cancelled) return;
+        if (!response.ok || payload?.configured !== true) {
+          setAccountStatus('unavailable');
+          return;
+        }
+        setAccountStatus('ready');
+        setAccountUser(payload.user && typeof payload.user.id === 'string' ? { id: payload.user.id, email: typeof payload.user.email === 'string' ? payload.user.email : '' } : null);
+      })
+      .catch(() => { if (!cancelled) setAccountStatus('unavailable'); });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!accountUser || !storageReady) {
+      if (!accountUser) {
+        cloudHydratedUserRef.current = null;
+        setCloudSyncReady(false);
+        setCloudSyncState('idle');
+      }
+      return;
+    }
+    if (cloudHydratedUserRef.current === accountUser.id) return;
+    cloudHydratedUserRef.current = accountUser.id;
+    let cancelled = false;
+    setCloudSyncReady(false);
+    setCloudSyncState('syncing');
+    void (async () => {
+      const response = await fetch('/api/workspace', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      const payload = await response.json().catch(() => null);
+      if (cancelled) return;
+      if (!response.ok) throw new Error(payload?.error || 'Could not open the saved workspace.');
+      if (payload?.workspace && !isSavedWorkspace(payload.workspace)) throw new Error('The saved account workspace could not be read safely.');
+      const local = buildSavedWorkspace();
+      if (payload?.workspace) {
+        const cloud = payload.workspace as SavedWorkspace;
+        const merged = workspaceHasContent(local) ? mergeSavedWorkspaces(local, cloud) : cloud;
+        applySavedWorkspace(merged);
+        setNotice(workspaceHasContent(local) ? 'This browser and your account workspace are combined.' : 'Your account workspace is ready on this device.');
+      }
+      setCloudSyncReady(true);
+      setCloudSyncState('synced');
+    })().catch((error) => {
+      if (cancelled) return;
+      setCloudSyncReady(false);
+      setCloudSyncState('error');
+      setNotice(error instanceof Error ? error.message : 'Could not sync your account workspace.');
+    });
+    return () => { cancelled = true; };
+  }, [accountUser?.id, storageReady]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !accountUser || !cloudSyncReady || !storageReady) return;
+    const snapshot = buildSavedWorkspace();
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        setCloudSyncState('syncing');
+        const bytes = new Blob([JSON.stringify(snapshot)]).stream().pipeThrough(new CompressionStream('gzip'));
+        const body = await new Response(bytes).blob();
+        const response = await fetch('/api/workspace', { method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/gzip' }, body });
+        const payload = await response.json().catch(() => null);
+        if (!response.ok) throw new Error(payload?.error || 'Could not sync your workspace.');
+        setCloudSyncState('synced');
+      })().catch((error) => {
+        setCloudSyncState('error');
+        setNotice(error instanceof Error ? error.message : 'Could not sync your workspace.');
+      });
+    }, 1300);
+    return () => window.clearTimeout(timer);
+  }, [accountUser?.id, cloudSyncReady, storageReady, notes, questionsText, demoMaterial, matches, attempted, correct, history, subjects, activeSubjectId, selectedSourceId, selectedSourceIds, sourceScope]);
 
   useEffect(() => {
     if (Platform.OS !== 'web') return;
@@ -1924,6 +2124,75 @@ function GlassCard({ children, style, dark = false }: { children: React.ReactNod
     </View>
   </View>;
 
+  const beginGoogleSignIn = () => {
+    if (accountStatus !== 'ready' || Platform.OS !== 'web') {
+      setAccountMessage('Account sign-in is not configured on this preview yet.');
+      return;
+    }
+    window.location.assign('/api/auth?action=google');
+  };
+
+  const sendAccountLink = async () => {
+    if (accountStatus !== 'ready' || !accountEmail.trim()) {
+      setAccountMessage('Enter your email address first.');
+      return;
+    }
+    setAccountBusy(true);
+    setAccountMessage('');
+    setAccountEmailSent(false);
+    try {
+      const response = await fetch('/api/auth?action=email', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ email: accountEmail.trim() }) });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(payload?.error || 'Could not send a sign-in link.');
+      setAccountEmailSent(true);
+      setAccountMessage(`If ${accountEmail.trim()} can sign in, a link is on its way.`);
+    } catch (error) {
+      setAccountMessage(error instanceof Error ? error.message : 'Could not send a sign-in link.');
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const signOutAccount = async () => {
+    setAccountBusy(true);
+    try {
+      const response = await fetch('/api/auth?action=signout', { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      if (!response.ok) throw new Error('Could not sign out. Please try again.');
+      setAccountUser(null);
+      setCloudSyncReady(false);
+      setAccountMessage('Signed out. This browser’s guest workspace is still here.');
+    } catch {
+      setAccountMessage('Could not sign out. Please try again.');
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const accountModal = <Modal visible={showAccountModal} transparent animationType="fade" onRequestClose={() => setShowAccountModal(false)}>
+    <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.78)', justifyContent: 'center', alignItems: 'center', padding: compact ? 12 : 20 }}>
+      <View style={[styles.card, { width: '100%', maxWidth: 520, maxHeight: '90%', gap: 14, backgroundColor: '#0b1913', borderColor: 'rgba(143,203,166,0.35)', padding: compact ? 16 : 22 }]}>
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}><View style={{ flex: 1, gap: 5 }}><Text style={styles.label}>YOUR RECALL LOOP</Text><Text style={{ color: palette.ink, fontSize: 22, fontWeight: '800' }}>{accountUser ? 'Account' : 'Sign in or stay on this device'}</Text></View><ActionButton compact secondary label="Close" onPress={() => setShowAccountModal(false)} /></View>
+        {accountUser ? <>
+          <Text style={styles.body}>{accountUser.email || 'Signed in'} · Your workspace syncs to this account.</Text>
+          <Text style={styles.small}>Sync status · {cloudSyncState === 'syncing' ? 'Syncing…' : cloudSyncState === 'error' ? 'Needs attention' : cloudSyncState === 'synced' ? 'Up to date' : 'Checking'}</Text>
+          <ActionButton compact secondary disabled={accountBusy} label={accountBusy ? 'Signing out…' : 'Sign out'} onPress={() => void signOutAccount()} />
+        </> : <>
+          <Text style={styles.body}>Sign in to sync your folders, extracted source text, questions, and progress across devices. Original PDF/PPT files and your AI key stay on this device.</Text>
+          <Text style={styles.small}>Your existing browser workspace will be combined with your account after sign-in. You can continue as a guest at any time.</Text>
+          {accountStatus === 'unavailable' && <View style={{ borderRadius: 12, borderWidth: 1, borderColor: 'rgba(245,216,94,0.28)', backgroundColor: 'rgba(245,216,94,0.08)', padding: 12, gap: 4 }}><Text style={{ color: '#fff2ad', fontWeight: '800' }}>Account service needs setup</Text><Text style={styles.small}>Add the Supabase server settings and Google provider credentials to activate sign-in on the deployed app.</Text></View>}
+          <ActionButton label={accountStatus === 'checking' ? 'Checking account service…' : 'Continue with Google'} disabled={accountStatus !== 'ready' || accountBusy} onPress={beginGoogleSignIn} />
+          <View style={{ height: 1, backgroundColor: palette.line, marginVertical: 2 }} />
+          <Text style={{ color: palette.ink, fontWeight: '800' }}>Or use an email link</Text>
+          <TextInput value={accountEmail} onChangeText={(value) => { setAccountEmail(value); setAccountEmailSent(false); setAccountMessage(''); }} placeholder="you@example.com" placeholderTextColor="#9ba6ad" keyboardType="email-address" autoCapitalize="none" autoCorrect={false} textContentType="emailAddress" accessibilityLabel="Email address" style={[styles.input, { minHeight: 48, textAlignVertical: 'center' }]} />
+          <ActionButton secondary disabled={accountStatus !== 'ready' || accountBusy || !accountEmail.trim()} label={accountBusy ? 'Sending…' : 'Send sign-in link'} onPress={() => void sendAccountLink()} />
+          {accountEmailSent && <Text accessibilityLiveRegion="polite" style={{ color: '#a6e5b8', fontSize: 13 }}>{accountMessage}</Text>}
+        </>}
+        {!!accountMessage && !accountEmailSent && <Text accessibilityLiveRegion="polite" style={[styles.small, { color: '#ffe7a0' }]}>{accountMessage}</Text>}
+        {!accountUser && <Pressable accessibilityRole="button" onPress={() => { setAccountMessage(''); setShowAccountModal(false); }} style={{ minHeight: 44, alignItems: 'center', justifyContent: 'center' }}><Text style={{ color: '#b8e8c7', fontWeight: '800' }}>Continue as guest</Text></Pressable>}
+      </View>
+    </View>
+  </Modal>;
+
   const navItems = [
     { id: 'home' as const, icon: '⌂', label: 'Home' },
     { id: 'modes' as const, icon: '◉', label: 'Review' },
@@ -1939,7 +2208,7 @@ function GlassCard({ children, style, dark = false }: { children: React.ReactNod
     </Svg>
     <Text testID="brand-wordmark" style={{ color: Platform.OS === 'web' ? 'transparent' : '#dff5e6', fontFamily: Platform.OS === 'web' ? 'Segoe UI Variable, Inter, system-ui, sans-serif' : undefined, fontSize: 23, fontWeight: '600', letterSpacing: -0.65, textShadowColor: 'rgba(177,255,202,0.28)', textShadowRadius: 12, textShadowOffset: { width: 0, height: 1 } }}>Recall Loop</Text>
   </Pressable>
-  const registerButton = <Pressable testID="register-glass" accessibilityRole="button" style={{ minHeight: 44, paddingVertical: 10, paddingHorizontal: 18, borderRadius: 22, borderWidth: 1, borderColor: 'rgba(190,255,216,0.28)', backgroundColor: 'rgba(202,255,222,0.08)', alignItems: 'center', justifyContent: 'center' }}><Text style={{ color: palette.ink, fontWeight: '700', fontSize: 13 }}>Register</Text></Pressable>;
+  const registerButton = <Pressable testID="register-glass" accessibilityRole="button" accessibilityLabel={accountUser ? `Account for ${accountUser.email}` : 'Register or sign in'} onPress={() => { setAccountMessage(''); setShowAccountModal(true); }} style={{ minHeight: 44, paddingVertical: 10, paddingHorizontal: 18, borderRadius: 22, borderWidth: 1, borderColor: 'rgba(190,255,216,0.28)', backgroundColor: 'rgba(202,255,222,0.08)', alignItems: 'center', justifyContent: 'center' }}><Text style={{ color: palette.ink, fontWeight: '700', fontSize: 13 }}>{accountUser ? 'Account' : 'Register'}</Text></Pressable>;
   const pinnedNav = <View testID="nav-track" style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center', justifyContent: 'center' }}>
     <View testID="nav-glass-indicator" pointerEvents="none" style={{ position: 'absolute', left: 0, top: 0, width: 0, height: 0, borderRadius: 24 }} />
     {navItems.map((item) => { const active = activeNavId === item.id; return <Pressable key={item.id} testID={`nav-item-${item.id}`} onPress={() => setPage(item.id)} style={{ zIndex: 1, minHeight: 42, paddingVertical: 9, paddingHorizontal: 12, borderRadius: 18, backgroundColor: Platform.OS === 'web' ? 'transparent' : active ? 'rgba(33,129,91,0.40)' : 'rgba(255,255,255,0.04)', borderWidth: 1, borderColor: Platform.OS !== 'web' && active ? 'rgba(90,210,141,0.28)' : 'transparent', alignItems: 'center', justifyContent: 'center' }}><Text style={{ color: active ? '#eaffef' : '#b9c5c0', fontWeight: '700', fontSize: 12 }}>{item.label}</Text></Pressable>; })}
@@ -2212,6 +2481,7 @@ function GlassCard({ children, style, dark = false }: { children: React.ReactNod
 
   return <View style={styles.page}>
     <StatusBar style="light" />
+    {accountModal}
     <View style={styles.shell}>
       <View style={styles.main}>
         <View style={{ position: 'absolute', top: 0, left: 0, right: 0, zIndex: 10, backgroundColor: 'rgba(5,16,12,0.96)' }}><View style={[styles.inner, compact && { paddingHorizontal: 16 }]}>{fixedHeader}</View></View>
