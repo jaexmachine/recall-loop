@@ -22,6 +22,7 @@ import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { parse as parsePowerPoint, renderSlideToSvg, slideText } from '@web-ppt/core';
 import { checkAnswerWithAI, draftQuestionsWithAI, embedTexts, generateStudySetWithAI, summarizeWithAI, type AiProvider, type AiResult, type AiStudySet } from './ai';
 import { StudySetStudio } from './StudySetStudio';
+import { MatchPairsQuiz, type PairReference } from './MatchPairsQuiz';
 import { parseFlashcardCsv, parseMultipleChoiceCsv, parsePracticeQuizHtml, parseQuizResultsHtml, type ImportedFlashcard, type ImportedMultipleChoice } from './quizImport';
 import { chunkSourceText, searchVectorRecords, type SourceChunkInput, type VectorRecord } from './vectorRag';
 
@@ -254,6 +255,15 @@ function prepareStudyItems<T>(items: T[], historyFilter: 'all' | 'new' | 'missed
     }
   }
   return count === 'all' ? prepared : prepared.slice(0, count);
+}
+
+function buildMatchRounds(cards: ImportedFlashcard[], size = 4) {
+  const prepared = cards.filter((card) => card.front.trim() && card.back.trim());
+  if (prepared.length < 2) return [];
+  const rounds: ImportedFlashcard[][] = [];
+  for (let index = 0; index < prepared.length; index += size) rounds.push(prepared.slice(index, index + size));
+  if (rounds.length > 1 && rounds.at(-1)?.length === 1) rounds[rounds.length - 2].push(...rounds.pop()!);
+  return rounds;
 }
 
 function workspaceHasContent(workspace: SavedWorkspace) {
@@ -893,7 +903,7 @@ export default function App() {
   const [addTab, setAddTab] = useState<'notes' | 'questions'>('notes');
   const [showMatchReview, setShowMatchReview] = useState(false);
   const [expandedMatchIndex, setExpandedMatchIndex] = useState<number | null>(null);
-  const [studyFormat, setStudyFormat] = useState<'flashcards' | 'qa' | 'read'>('qa');
+  const [studyFormat, setStudyFormat] = useState<'flashcards' | 'match' | 'qa' | 'read'>('qa');
   const [questionHistoryFilter, setQuestionHistoryFilter] = useState<'all' | 'new' | 'missed'>('all');
   const [questionCount, setQuestionCount] = useState<'all' | 5 | 10 | 20>('all');
   const [shuffleQuestions, setShuffleQuestions] = useState(false);
@@ -1301,6 +1311,7 @@ export default function App() {
     ...practiceQuestionList.filter((question) => !importedQuestionKeys.has(question.trim().toLocaleLowerCase())).map((front) => ({ front, back: '', source: '' })),
   ];
   const flashcardDeck = flashcardReviewDeck || allFlashcards;
+  const matchRounds = buildMatchRounds(flashcardDeck);
   const unknownFlashcards = flashcardDeck.filter((card) => flashcardRatings[flashcardKey(card)] === 'unknown');
   const knownFlashcardCount = allFlashcards.filter((card) => flashcardRatings[flashcardKey(card)] === 'known').length;
   const seenQuestionKeys = new Set(history.map((attempt) => attempt.question.trim().toLocaleLowerCase()));
@@ -1877,17 +1888,18 @@ function GlassCard({ children, style, dark = false }: { children: React.ReactNod
     setSelectedSourceIds(nextIds); setSelectedSourceId(null); setSourceScope('selected'); setMatches(buildMatches(nextSegments, questionList));
   };
 
-  const beginStudyFormat = (format: 'flashcards' | 'qa' | 'read') => {
+  const beginStudyFormat = (format: 'flashcards' | 'match' | 'qa' | 'read') => {
     const sourceSegments = [...(selectedSourceIds.includes('__notes__') ? asStudySegments(notes) : []), ...(activeSubject?.files.filter((file) => file.role === 'source' && selectedSourceIds.includes(file.id)).flatMap(fileSegments) || [])];
     if (format === 'read' && !selectedSourceIds.length) { notify('Select at least one source to read.'); return; }
     if (format === 'flashcards' && !selectedFlashcardCandidates.length) { notify('No cards match those source and history filters.'); return; }
+    if (format === 'match' && selectedFlashcardCandidates.filter((card) => card.back.trim()).length < 2) { notify('Add at least two answered cards to match terms and definitions.'); return; }
     if (format === 'qa' && !selectedSourceIds.length && !selectedQuestionCandidates.length) { notify('Select a source or question set to study.'); return; }
     setSourceScope('selected'); setStudyFormat(format); setFlashcardRevealed(false); setReadMaterialIndex(0); setPreviewSlideIndex(0);
-    const sessionCards = format === 'flashcards' ? selectedFlashcardCandidates : [];
+    const sessionCards = format === 'flashcards' || format === 'match' ? selectedFlashcardCandidates.filter((card) => format !== 'match' || card.back.trim()) : [];
     const sessionQuestionPool = format === 'qa' ? (matchingQuestionCandidates.length ? matchingQuestionCandidates : draftPracticeQuestions(sourceSegments.map((segment) => segment.text).join('\n\n'))) : [];
-    const sessionQuestions = format === 'flashcards' ? sessionCards.map((card) => card.front) : format === 'qa' ? prepareStudyItems(sessionQuestionPool, questionHistoryFilter, questionCount, shuffleQuestions, seenQuestionKeys, missedQuestionKeys, (question) => question) : [];
+    const sessionQuestions = format === 'flashcards' || format === 'match' ? sessionCards.map((card) => card.front) : format === 'qa' ? prepareStudyItems(sessionQuestionPool, questionHistoryFilter, questionCount, shuffleQuestions, seenQuestionKeys, missedQuestionKeys, (question) => question) : [];
     if (format !== 'read' && !sessionQuestions.length) { notify('Add questions or clearer source notes before starting practice.'); return; }
-    if (format === 'flashcards') { setFlashcardReviewDeck(sessionCards); setFlashcardSourceResult(null); setQuestionIndex(0); }
+    if (format === 'flashcards' || format === 'match') { setFlashcardReviewDeck(sessionCards); setFlashcardSourceResult(null); setQuestionIndex(0); }
     setActiveSessionQuestions(sessionQuestions);
     if (!practiceQuestionList.length && format === 'qa' && sessionQuestions.length) setQuestionsText(sessionQuestions.map((question, index) => `${index + 1}. ${question}`).join('\n'));
     setMatches(buildMatches(sourceSegments, sessionQuestions));
@@ -2308,6 +2320,7 @@ function GlassCard({ children, style, dark = false }: { children: React.ReactNod
           {!!selectedSourceIds.length && <Text style={styles.small}>{selectedSourceIds.length} lecture source{selectedSourceIds.length === 1 ? '' : 's'} selected</Text>}
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 9 }}>
             <ActionButton label={`Flashcards · ${selectedFlashcardCandidates.length}`} disabled={!selectedFlashcardCandidates.length} onPress={() => beginStudyFormat('flashcards')} />
+            <ActionButton secondary label={`Match pairs · ${buildMatchRounds(selectedFlashcardCandidates.filter((card) => card.back.trim())).length} sets`} disabled={buildMatchRounds(selectedFlashcardCandidates.filter((card) => card.back.trim())).length === 0} onPress={() => beginStudyFormat('match')} />
             <ActionButton secondary label={`Q&A · ${selectedQuestionCandidates.length}`} disabled={!selectedQuestionCandidates.length && !selectedSourceIds.length} onPress={() => beginStudyFormat('qa')} />
             <ActionButton secondary label={`Quiz · ${selectedQuizCandidates.length}`} disabled={!selectedQuizCandidates.length} onPress={() => void startQuiz(selectedImportedMultipleChoice.map((item) => item.question))} />
             <ActionButton secondary label="Read sources" disabled={!selectedSourceIds.length} onPress={() => beginStudyFormat('read')} />
@@ -2347,20 +2360,36 @@ function GlassCard({ children, style, dark = false }: { children: React.ReactNod
     {activeOverview ? <><Text style={[styles.body, { color: '#e0ebe4' }]}>{activeOverview.summary}</Text>{!!activeOverview.keyPoints.length && <View style={{ gap: 7 }}><Text style={styles.label}>KEY IDEAS</Text>{activeOverview.keyPoints.map((point, index) => <Text key={`${index}-${point}`} style={[styles.body, { color: '#d7e2dc' }]}>• {point}</Text>)}</View>}{!!activeOverview.vocabulary.length && <View style={{ gap: 6 }}>{activeOverview.vocabulary.slice(0, 4).map(({ term, definition }) => <Text key={term} style={styles.small}><Text style={{ color: palette.ink, fontWeight: '800' }}>{term}: </Text>{definition}</Text>)}</View>}</> : <View style={{ gap: 8, borderRadius: 12, padding: 13, borderWidth: 1, borderColor: palette.line, backgroundColor: 'rgba(255,255,255,0.035)' }}><Text style={[styles.body, { color: '#d7e2dc' }]}>{!studySourceText.trim() ? 'Your selected questions are ready. Add lecture sources any time to connect answers back to the material.' : aiBusy ? 'Reading your selected sources and preparing an overview…' : apiKey ? 'Generate a concise overview from the selected material.' : 'Connect your AI key to get a source-grounded overview.'}</Text>{!!studySourceText.trim() && !aiBusy && <ActionButton compact secondary label={apiKey ? 'Generate overview' : `Connect ${aiProviderName}`} onPress={() => void generateSummary()} />}</View>}
     {!!overviewQuestions.length && <View style={{ gap: 7, borderTopWidth: 1, borderColor: palette.line, paddingTop: 12 }}><Text style={styles.label}>{overviewQuestions.length} SELECTED QUESTION{overviewQuestions.length === 1 ? '' : 'S'}</Text>{overviewQuestions.slice(0, 3).map((question, index) => <Text key={`${index}-${question}`} numberOfLines={2} style={styles.small}>{index + 1}. {question}</Text>)}{overviewQuestions.length > 3 && <Text style={styles.small}>+ {overviewQuestions.length - 3} more</Text>}</View>}
     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 9, borderTopWidth: 1, borderColor: palette.line, paddingTop: 12 }}>
-      {studyFormat === 'flashcards' ? <ActionButton label="Start flashcards →" disabled={aiBusy || !flashcardDeck.length} onPress={() => { setQuestionIndex(0); setFlashcardRevealed(false); setPhase('diagnostic'); }} /> : overviewQuestions.length ? <ActionButton label="Start diagnostic →" disabled={aiBusy} onPress={startDiagnostic} /> : <ActionButton label="Read the module →" disabled={aiBusy} onPress={startModuleReading} />}
+      {studyFormat === 'match' ? <ActionButton label={`Start matching · ${matchRounds.length} sets →`} disabled={aiBusy || !matchRounds.length} onPress={() => { setQuestionIndex(0); setPhase('diagnostic'); }} /> : studyFormat === 'flashcards' ? <ActionButton label="Start flashcards →" disabled={aiBusy || !flashcardDeck.length} onPress={() => { setQuestionIndex(0); setFlashcardRevealed(false); setPhase('diagnostic'); }} /> : overviewQuestions.length ? <ActionButton label="Start diagnostic →" disabled={aiBusy} onPress={startDiagnostic} /> : <ActionButton label="Read the module →" disabled={aiBusy} onPress={startModuleReading} />}
       {studyFormat === 'flashcards' && overviewQuestions.length > 0 && <ActionButton secondary label="Start with the questions" disabled={aiBusy} onPress={startDiagnostic} />}
-      {studyFormat !== 'flashcards' && overviewQuestions.length > 0 && <ActionButton secondary label="Read module first" disabled={aiBusy} onPress={startModuleReading} />}
-      {studyFormat !== 'flashcards' && !overviewQuestions.length && <ActionButton secondary label={aiBusy ? 'Preparing quiz…' : 'Take quiz now'} disabled={aiBusy} onPress={() => void startQuiz()} />}
-      {overviewQuestions.length > 0 && studyFormat !== 'flashcards' && <ActionButton secondary label="Skip to reading" disabled={aiBusy} onPress={startModuleReading} />}
+      {studyFormat !== 'flashcards' && studyFormat !== 'match' && overviewQuestions.length > 0 && <ActionButton secondary label="Read module first" disabled={aiBusy} onPress={startModuleReading} />}
+      {studyFormat !== 'flashcards' && studyFormat !== 'match' && !overviewQuestions.length && <ActionButton secondary label={aiBusy ? 'Preparing quiz…' : 'Take quiz now'} disabled={aiBusy} onPress={() => void startQuiz()} />}
+      {overviewQuestions.length > 0 && studyFormat !== 'flashcards' && studyFormat !== 'match' && <ActionButton secondary label="Skip to reading" disabled={aiBusy} onPress={startModuleReading} />}
     </View>
   </View>;
   const phaseStep = phase === 'overview' ? 1 : phase === 'diagnostic' ? 2 : phase === 'module' ? 3 : phase === 'review' ? 3 : 4;
   const phaseTotal = 4;
-  const phaseDescription = phase === 'overview' ? 'get the big picture' : phase === 'module' ? 'review question-linked material' : phase === 'diagnostic' ? `question ${questionIndex + 1} · first recall` : phase === 'review' ? 'revisit the linked source' : `question ${questionIndex + 1} · quiz`;
-  const studyScreen = <View style={styles.content}>
-    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}><View><Text style={styles.label}>{mode.toUpperCase()} MODE · {displayModuleTitle.toUpperCase()}</Text><Text style={[styles.title, { marginTop: 7 }]}>{phase === 'overview' ? 'Start with the big picture' : phase === 'module' ? 'Review the module' : phase === 'diagnostic' ? 'Quick diagnostic' : phase === 'review' ? 'Review this part' : 'Take the quiz'}</Text></View><ActionButton label="Exit session" secondary onPress={() => setPage('home')} /></View>
-    <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>{Array.from({ length: phaseTotal }, (_, index) => <View key={index} style={{ height: 6, flex: 1, backgroundColor: index < phaseStep ? (index + 1 === phaseStep ? palette.yellow : palette.green) : palette.line, borderRadius: 5 }} />)}<Text style={styles.small}>{phaseStep} of {phaseTotal} · {phaseDescription}</Text></View>
-    {phase === 'overview' ? overviewPanel : phase === 'review' ? reviewPanel : phase === 'flashcardsDone' ? flashcardsDonePanel : phase === 'module' && studyFormat === 'read' ? <View style={{ gap: 14 }}>{selectedSourceIds.includes('__notes__') && !!notes.trim() && <View testID="torch-block" style={[styles.card, { gap: 8 }]}><Text style={styles.label}>SUBJECT NOTES</Text><Text style={{ color: palette.ink, fontSize: 15, lineHeight: 25 }}>{notes}</Text></View>}{selectedStudyFiles.map((file, fileIndex) => fileIndex === readMaterialIndex ? <View key={file.id} testID="torch-block" style={[styles.card, { gap: 10 }]}><View style={{ flexDirection: compact ? 'column' : 'row', alignItems: compact ? 'stretch' : 'center', justifyContent: 'space-between', gap: 8 }}><View><Text style={styles.label}>MATERIAL {fileIndex + 1} OF {selectedStudyFiles.length}</Text><Text style={{ color: palette.ink, fontSize: 18, fontWeight: '800', marginTop: 3 }}>{file.name}</Text></View><View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 7 }}><ActionButton compact secondary disabled={fileIndex <= 0} label="← Previous material" onPress={() => navigateReadMaterial(-1)} /><ActionButton compact secondary disabled={fileIndex >= selectedStudyFiles.length - 1} label="Next material →" onPress={() => navigateReadMaterial(1)} /></View></View>{lecturePreview(file, undefined, true)}<View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}><Pressable accessibilityRole="button" accessibilityState={{ expanded: showExtractedText }} onPress={() => setShowExtractedText((shown) => !shown)} style={{ minHeight: 40, justifyContent: 'center', alignSelf: 'flex-start', paddingHorizontal: 7 }}><Text style={{ color: '#b8e8c7', fontWeight: '800' }}>{showExtractedText ? 'Hide extracted text' : 'View extracted text'}</Text></Pressable><ActionButton compact label="Take quiz now →" onPress={() => void startQuiz()} /></View>{showExtractedText && <Text style={{ color: palette.ink, fontSize: 14, lineHeight: 23 }}>{file.text || 'No selectable text was found.'}</Text>}</View> : null)}{!selectedStudyFiles.length && <ActionButton label="Take quiz now →" onPress={() => void startQuiz()} />}</View> : studyFormat === 'flashcards' ? <View style={{ gap: 14 }}>
+  const phaseDescription = studyFormat === 'match' && phase === 'diagnostic' ? `set ${questionIndex + 1} of ${matchRounds.length} · match pairs` : phase === 'overview' ? 'get the big picture' : phase === 'module' ? 'review question-linked material' : phase === 'diagnostic' ? `question ${questionIndex + 1} · first recall` : phase === 'review' ? 'revisit the linked source' : `question ${questionIndex + 1} · quiz`;
+  const matchingPanel = <MatchPairsQuiz
+    key={flashcardDeck.map((card) => `${card.front}\u0000${card.back}`).join('\u0001')}
+    rounds={matchRounds}
+    findReference={(card) => matches.find((match) => match.question === card.front && (match.overlap > 0 || match.manual)) || null}
+    onRoundChange={setQuestionIndex}
+    onOpenReference={(reference: PairReference) => {
+      const linkedMatch = matches.find((match) => match.passage === reference.passage && match.sourceLabel === reference.sourceLabel);
+      if (linkedMatch) void openSourceLocation(linkedMatch);
+      else setSourceReader({ title: reference.sourceLabel || 'Study material', location: reference.sourceLabel || 'Linked passage', text: reference.passage });
+    }}
+    onSubmitRound={(cards, selections) => {
+      const createdAt = new Date().toISOString();
+      const attempts: StudyAttempt[] = cards.map((card, index) => ({ id: `${Date.now()}-${index}-${Math.random().toString(36).slice(2, 7)}`, question: card.front, mode, outcome: selections[index] === card.back.trim() ? 'correct' : 'missed', createdAt }));
+      setAttempted((count) => count + attempts.length);
+      setCorrect((count) => count + attempts.filter((attempt) => attempt.outcome === 'correct').length);
+      setHistory((previous) => [...attempts, ...previous].slice(0, 200));
+    }}
+  />;
+  const readModulePanel = <View style={{ gap: 14 }}>{selectedSourceIds.includes('__notes__') && !!notes.trim() && <View testID="torch-block" style={[styles.card, { gap: 8 }]}><Text style={styles.label}>SUBJECT NOTES</Text><Text style={{ color: palette.ink, fontSize: 15, lineHeight: 25 }}>{notes}</Text></View>}{selectedStudyFiles.map((file, fileIndex) => fileIndex === readMaterialIndex ? <View key={file.id} testID="torch-block" style={[styles.card, { gap: 10 }]}><View style={{ flexDirection: compact ? 'column' : 'row', alignItems: compact ? 'stretch' : 'center', justifyContent: 'space-between', gap: 8 }}><View><Text style={styles.label}>MATERIAL {fileIndex + 1} OF {selectedStudyFiles.length}</Text><Text style={{ color: palette.ink, fontSize: 18, fontWeight: '800', marginTop: 3 }}>{file.name}</Text></View><View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 7 }}><ActionButton compact secondary disabled={fileIndex <= 0} label="← Previous material" onPress={() => navigateReadMaterial(-1)} /><ActionButton compact secondary disabled={fileIndex >= selectedStudyFiles.length - 1} label="Next material →" onPress={() => navigateReadMaterial(1)} /></View></View>{lecturePreview(file, undefined, true)}<View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}><Pressable accessibilityRole="button" accessibilityState={{ expanded: showExtractedText }} onPress={() => setShowExtractedText((shown) => !shown)} style={{ minHeight: 40, justifyContent: 'center', alignSelf: 'flex-start', paddingHorizontal: 7 }}><Text style={{ color: '#b8e8c7', fontWeight: '800' }}>{showExtractedText ? 'Hide extracted text' : 'View extracted text'}</Text></Pressable><ActionButton compact label="Take quiz now →" onPress={() => void startQuiz()} /></View>{showExtractedText && <Text style={{ color: palette.ink, fontSize: 14, lineHeight: 23 }}>{file.text || 'No selectable text was found.'}</Text>}</View> : null)}{!selectedStudyFiles.length && <ActionButton label="Take quiz now →" onPress={() => void startQuiz()} />}</View>;
+  const flashcardPanel = <View style={{ gap: 14 }}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={flashcardRevealed ? 'Flashcard answer. Tap to show the question.' : 'Flashcard question. Tap to reveal the answer.'}
@@ -2460,9 +2489,13 @@ function GlassCard({ children, style, dark = false }: { children: React.ReactNod
           <ActionButton compact label="Know" onPress={() => rateFlashcard('known')} />
         </>}
       </View>
-    </View> : phase === 'module' ? reviewPanel : quizPanel}
+    </View>;
+  const studyContent = phase === 'overview' ? overviewPanel : phase === 'review' ? reviewPanel : phase === 'flashcardsDone' ? flashcardsDonePanel : phase === 'module' && studyFormat === 'read' ? readModulePanel : studyFormat === 'match' ? matchingPanel : studyFormat === 'flashcards' ? flashcardPanel : phase === 'module' ? reviewPanel : quizPanel;
+  const studyScreen = <View style={styles.content}>
+    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}><View><Text style={styles.label}>{mode.toUpperCase()} MODE · {displayModuleTitle.toUpperCase()}</Text><Text style={[styles.title, { marginTop: 7 }]}>{phase === 'overview' ? 'Start with the big picture' : studyFormat === 'match' ? 'Match the pairs' : phase === 'module' ? 'Review the module' : phase === 'diagnostic' ? 'Quick diagnostic' : phase === 'review' ? 'Review this part' : 'Take the quiz'}</Text></View><ActionButton label="Exit session" secondary onPress={() => setPage('home')} /></View>
+    <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>{Array.from({ length: phaseTotal }, (_, index) => <View key={index} style={{ height: 6, flex: 1, backgroundColor: index < phaseStep ? (index + 1 === phaseStep ? palette.yellow : palette.green) : palette.line, borderRadius: 5 }} />)}<Text style={styles.small}>{phaseStep} of {phaseTotal} · {phaseDescription}</Text></View>
+    {studyContent}
   </View>;
-
   const readyCount = history.filter((attempt) => attempt.outcome === 'correct' || attempt.outcome === 'self-rated-ready').length;
   const reviewCount = history.filter((attempt) => attempt.outcome === 'missed' || attempt.outcome === 'needs-review').length;
   const insightsScreen = <View style={styles.content}>
